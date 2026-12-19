@@ -17,10 +17,12 @@ import {
 	_getEmbedInFlight,
 	_getUpdateTimer,
 	_resetBaseDir,
+	_resetCompleteForTest,
 	_resetExecFileForTest,
 	_resetMemorySnapshot,
 	_resetQmdJsResolutionForTest,
 	_setBaseDir,
+	_setCompleteForTest,
 	_setExecFileForTest,
 	_setQmdAvailable,
 	buildMemoryContext,
@@ -1828,6 +1830,126 @@ describe("lifecycle hooks", () => {
 		test("getExitSummaryReasoningEffort treats empty string as default", () => {
 			process.env.PI_MEMORY_EXIT_SUMMARY_REASONING_EFFORT = "   ";
 			expect(getExitSummaryReasoningEffort()).toBe("low");
+		});
+	});
+
+	describe("exit summary provider request", () => {
+		const fourMessageBranch = () => [
+			{
+				type: "message",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "Please remember we chose dark mode." }],
+					timestamp: Date.now(),
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "Noted, using it for the storage layer." }],
+					timestamp: Date.now(),
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "Also migrate the config to match." }],
+					timestamp: Date.now(),
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "Done — config migrated and tests pass." }],
+					timestamp: Date.now(),
+				},
+			},
+		];
+
+		afterEach(() => {
+			_resetCompleteForTest();
+		});
+
+		test("passes the active sessionId to complete() and persists the summary", async () => {
+			// Regression: providers like opencode-go require an
+			// x-opencode-session header, which pi-ai derives from options.sessionId.
+			// Omitting it made the summary request fail with 400 MissingSessionID
+			// and silently dropped the exit summary.
+			let capturedOptions: any;
+			_setCompleteForTest((async (_model: any, _context: any, options: any) => {
+				capturedOptions = options;
+				return {
+					role: "assistant",
+					content: [
+						{
+							type: "text",
+							text: "### Decisions\n- Chose SQLite.\n### Lessons Learned\nNone.\n### Notes\nNone.\n### Follow-ups\nNone.",
+						},
+					],
+					api: "openai-completions",
+					provider: "opencode-go",
+					model: "deepseek-v4.1-flash",
+					usage: {
+						input: 1,
+						output: 1,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 2,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				} as any;
+			}) as any);
+			const ctx = createShutdownCtx({
+				sessionId: "sess-opencode-1234",
+				branch: fourMessageBranch(),
+				model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+				modelRegistry: { getApiKey: mock(async () => "key") },
+			});
+
+			await hooks.session_shutdown({ reason: "quit" }, ctx);
+
+			expect(capturedOptions?.sessionId).toBe("sess-opencode-1234");
+			expect(fs.existsSync(dailyPath(todayStr()))).toBe(true);
+			expect(fs.readFileSync(dailyPath(todayStr()), "utf-8")).toContain("Chose SQLite.");
+		});
+
+		test("surfaces provider error stopReason instead of treating it as an empty summary", async () => {
+			_setCompleteForTest((async () => ({
+				role: "assistant",
+				content: [],
+				api: "openai-completions",
+				provider: "opencode-go",
+				model: "deepseek-v4.1-flash",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "error",
+				errorMessage: "400 MissingSessionID",
+				timestamp: Date.now(),
+			})) as any);
+			const baseCtx = createShutdownCtx({
+				branch: fourMessageBranch(),
+				model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+				modelRegistry: { getApiKey: mock(async () => "key") },
+			});
+			const notify = mock(() => {});
+			const ctx = { ...baseCtx, hasUI: true, ui: { notify } };
+
+			await hooks.session_shutdown({ reason: "quit" }, ctx);
+
+			expect(fs.existsSync(dailyPath(todayStr()))).toBe(false);
+			expect(notify).toHaveBeenCalled();
+			expect(String((notify as any).mock.calls[0][0])).toContain("MissingSessionID");
 		});
 	});
 

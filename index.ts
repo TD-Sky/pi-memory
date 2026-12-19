@@ -416,6 +416,15 @@ function resolveExitSummaryModel(ctx: ExtensionContext): ExtensionContext["model
 	return ctx.model;
 }
 
+function notifyShutdownWarning(ctx: ExtensionContext, message: string) {
+	if (!ctx.hasUI) return;
+	try {
+		ctx.ui.notify(`pi-memory: ${message}`, "warning");
+	} catch {
+		/* UI may already be tearing down during shutdown */
+	}
+}
+
 async function generateExitSummary(ctx: ExtensionContext): Promise<ExitSummaryResult> {
 	const branch = getSessionBranch(ctx);
 	if (!branch) {
@@ -464,11 +473,26 @@ async function generateExitSummary(ctx: ExtensionContext): Promise<ExitSummaryRe
 	];
 
 	try {
-		const response = await complete(
+		const response = await completeFn(
 			model,
 			{ systemPrompt: EXIT_SUMMARY_SYSTEM_PROMPT, messages: summaryMessages },
-			{ apiKey, reasoningEffort: getExitSummaryReasoningEffort() },
+			{
+				apiKey,
+				reasoningEffort: getExitSummaryReasoningEffort(),
+				// Providers such as opencode-go route requests by session and reject
+				// calls without x-opencode-session with HTTP 400 MissingSessionID.
+				// Pi core passes this for normal turns; direct complete() calls must too.
+				sessionId: ctx.sessionManager.getSessionId(),
+			},
 		);
+
+		if (response.stopReason === "error" || response.stopReason === "aborted") {
+			return {
+				summary: null,
+				error: response.errorMessage ?? `Summary request ${response.stopReason}`,
+				hasMessages: true,
+			};
+		}
 
 		const summaryText = response.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -993,6 +1017,19 @@ export function getEmbedProbeTimeoutMs(env: NodeJS.ProcessEnv = process.env): nu
 let updateTimer: ReturnType<typeof setTimeout> | null = null;
 let exitSummaryReason: ExitSummaryReason | null = null;
 let terminalInputUnsubscribe: (() => void) | null = null;
+
+type CompleteFn = typeof complete;
+let completeFn: CompleteFn = complete;
+
+/** Override the LLM complete implementation used by exit summaries (for testing). */
+export function _setCompleteForTest(fn: CompleteFn) {
+	completeFn = fn;
+}
+
+/** Restore the real LLM complete implementation (for testing). */
+export function _resetCompleteForTest() {
+	completeFn = complete;
+}
 
 /** Override execFile implementation (for testing). */
 export function _setExecFileForTest(fn: ExecFileFn) {
@@ -1536,6 +1573,17 @@ export default function (pi: ExtensionAPI) {
 					summaryTimer = setTimeout(() => resolve(null), getExitSummaryTimeoutMs());
 				});
 				const result = await Promise.race([summaryWork, expired]);
+				// Surface failures instead of dropping them silently: a provider
+				// rejection used to look exactly like "nothing to remember", leaving
+				// the daily log empty with no hint why.
+				if (result === null) {
+					notifyShutdownWarning(
+						ctx,
+						`exit summary timed out after ${getExitSummaryTimeoutMs()}ms; nothing written`,
+					);
+				} else if (result.error) {
+					notifyShutdownWarning(ctx, `exit summary failed (${result.error}); nothing written`);
+				}
 				// Only persist real summaries. The old fallback appended an
 				// all-"None." boilerplate block on every failed summarization
 				// (no API key, empty response, …), polluting the daily log —

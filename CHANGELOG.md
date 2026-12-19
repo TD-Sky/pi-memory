@@ -6,6 +6,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Exit summaries now pass the active `sessionId` to the model call. Providers
+  that route by session (e.g. `opencode-go`, which requires
+  `x-opencode-session`) previously rejected the summary request with HTTP 400
+  `MissingSessionID`, which was misreported as an empty summary and silently
+  dropped, so nothing was written to the daily log on quit.
+- Provider error responses (`stopReason === "error"` / `"aborted"`) are now
+  surfaced as warnings instead of being treated as an empty summary, and
+  timeouts warn that nothing was written.
+
 ## [0.4.2] — 2026-08-10
 
 ### Added
